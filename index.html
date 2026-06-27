@@ -1,0 +1,1068 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Calendar Platformer — January</title>
+<style>
+  /* Center the canvas, dark page so the play area pops. */
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #0b1020;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: system-ui, sans-serif;
+    color: #cdd6f4;
+  }
+  #game {
+    /* The icy blue border is a visual nod to the January theme. */
+    border: 2px solid #4a90d9;
+    background: #1a2236;
+    image-rendering: pixelated;
+  }
+  #hint {
+    position: fixed;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 13px;
+    opacity: 0.7;
+  }
+</style>
+</head>
+<body>
+  <div id="hint">← → to run · Space / ↑ to jump · grab the gift 🎁</div>
+  <canvas id="game" width="800" height="450"></canvas>
+
+<script>
+"use strict";
+
+/* ============================================================================
+ * CALENDAR PLATFORMER — JANUARY SLICE
+ *
+ * The big picture:
+ *   - The "world" is just data: a list of platforms, a list of ice zones, and
+ *     one gift. To add February later, you add more data of the same shape.
+ *   - The "game loop" runs ~60 times a second. Each tick it UPDATES physics
+ *     then DRAWS the result. That's the heartbeat of every game.
+ *   - A "camera" offset lets the world be wider than the screen; we scroll it
+ *     as the player moves right (the three "screens" of platforms).
+ * ==========================================================================*/
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+const VIEW_W = canvas.width;   // 800 — how much we can see at once
+const VIEW_H = canvas.height;  // 450
+
+/* ---------------------------------------------------------------------------
+ * TUNING CONSTANTS
+ * All speeds are in pixels per SECOND, all accelerations in pixels/sec².
+ * We multiply them by delta time each frame (see the loop) so the game feels
+ * identical at 30fps or 144fps. This is the single most important game-dev
+ * habit: never hard-code "move 5 pixels per frame" — frames aren't constant.
+ * ------------------------------------------------------------------------- */
+const GRAVITY        = 2000;   // pulls the player down every second
+const MOVE_ACCEL     = 6000;   // how hard we push sideways when a key is held
+const MAX_SPEED      = 320;    // top horizontal running speed
+const JUMP_VELOCITY  = -720;   // negative = upward (y grows downward on canvas)
+
+// Friction = how quickly horizontal speed bleeds off when you're NOT pressing
+// a direction. Higher number = stops faster. This is the knob the whole
+// January test turns: normal ground grips hard, ice barely grips at all.
+const GROUND_FRICTION = 18;    // grippy: stop almost immediately
+const ICE_FRICTION    = 1.2;   // slippery: keep gliding after you let go
+
+/* ---------------------------------------------------------------------------
+ * JUICE TUNING — game-feel knobs (this session)
+ * ------------------------------------------------------------------------- */
+const SHAKE_ON_DEATH = 16;     // starting shake magnitude in pixels
+const SHAKE_DECAY    = 12;     // how fast the shake fades (higher = quicker)
+
+/* ---------------------------------------------------------------------------
+ * CALENDAR THEME — the visual language that says "this map is a calendar".
+ * Purely cosmetic: drawn behind the play area, scrolls with the camera. One
+ * "day cell" is CELL px wide; 7 cells make a week. Days increase to the right.
+ * ------------------------------------------------------------------------- */
+const CELL = 100;              // width/height of one day cell, in world px
+const WEEK_DAYS = 7;
+const BANNER_H = 30;           // fixed month-title bar at the very top
+const GRID_TOP = 56;           // grid starts below the banner + weekday strip
+const GRID_LINE  = "rgba(150,170,205,0.10)";  // faint cell ruling
+const GRID_WEEK  = "rgba(150,170,205,0.20)";  // stronger line on week boundaries
+const DATE_COLOR = "rgba(200,215,240,0.22)";  // faint printed day numbers
+const WEEKDAY_COLOR = "rgba(200,215,240,0.55)";
+const WEEKEND_COLOR = "rgba(240,150,150,0.65)"; // calendars tint the weekend
+const WEEKDAYS = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
+/* ---------------------------------------------------------------------------
+ * THE WORLD + MONTHS
+ * Geometry constants are fixed for every month (we reuse the layout for now).
+ * Month-SPECIFIC data — name, palette, platforms, gift — lives in MONTHS[] and
+ * is swapped in by loadMonth() when the calendar flips. The rest of the engine
+ * reads the active month through the `let` bindings further below.
+ *
+ * One day = one CELL wide, so the world is exactly 31 cells across. Platform
+ * x-edges fall on cell boundaries, and ROW(r) snaps heights to grid lines:
+ * ROW(3) is the ground, ROW(2) is one cell higher (a 100px, jumpable step).
+ * ------------------------------------------------------------------------- */
+const ROW = (r) => GRID_TOP + r * CELL;
+const GROUND_Y = ROW(3);                // 356 — top of the ground = a grid line
+const LEDGE_Y  = ROW(2);                // 256 — one cell above the ground
+
+// Build a level spanning `days` cells. The opening weeks are identical every
+// month (tutorial ground, an ice week, a jump-gap at day 18); only the TAIL
+// adapts, so the finale + gift always land on the month's true last day. This
+// works for any real month length (28–31).
+function buildStandardLevel(days) {
+  const podiumX = (days - 1) * CELL;     // the final day's cell
+  const platforms = [
+    // Week 1 · days 1–7: tutorial ground
+    { x: 0,    y: GROUND_Y, w: 700, h: 100 },
+    { x: 500,  y: LEDGE_Y,  w: 100, h: 20 },               // step-up ledge (day 6)
+    // Week 2 · days 8–14: THE ICE, a full slick week
+    { x: 700,  y: GROUND_Y, w: 700, h: 100, ice: true },
+    { x: 900,  y: LEDGE_Y,  w: 200, h: 20, ice: true },    // icy ledge (days 10–11)
+    // Week 3 · days 15–21: grippy ground with one jump-gap (day 18)
+    { x: 1400, y: GROUND_Y, w: 300, h: 100 },              // days 15–17
+    { x: 1800, y: GROUND_Y, w: 300, h: 100 },              // days 19–21
+    // Week 4 onward: continuous ground up to the podium cell
+    { x: 2100, y: GROUND_Y, w: podiumX - 2100, h: 100 },
+    { x: 2300, y: LEDGE_Y,  w: 200, h: 20 },               // a raised ledge
+    // Finale: podium on the month's last day, holding the gift
+    { x: podiumX, y: LEDGE_Y, w: CELL, h: 20 },
+  ];
+  // Gift sits on the podium, centered inside the last day's cell.
+  const gift = { x: podiumX + (CELL - 30) / 2, y: LEDGE_Y - 38, w: 30, h: 38, collected: false };
+  return { platforms, gift };
+}
+
+// Each month: a name, a palette (theme), and a level builder. January is cool
+// blue; February shifts to warm rose/plum so the page-flip is unmistakable.
+// Real calendar lengths are accurate per month (2026 is not a leap year, so
+// February = 28). We only define the two months we've BUILT so far; the rest
+// follow the same shape later.
+const MONTHS = [
+  {
+    name: "JANUARY",
+    days: 31,
+    theme: {
+      cellA: "rgba(60,90,140,0.18)",  cellB: "rgba(45,70,115,0.18)",
+      ground: "#dfe7f0", groundTop: "#ffffff",
+      ice: "#7ec8f0",    iceTop: "#bfe6ff",
+      bannerBar: "rgba(20,28,46,0.82)", bannerAccent: "rgba(126,200,240,0.6)",
+      bannerText: "#bfe6ff",
+      snow: "#eaf2ff",
+      watermark: "rgba(160,185,225,0.03)",
+    },
+    season: {
+      sky: ["#141d33", "#222f4d"],   // cold deep blue, paler toward the horizon
+      sun: { xFrac: 0.80, y: 104, r: 24, color: "#cdd9ec",
+             glow: "rgba(205,217,236,0.22)" },   // low, pale, cold winter sun
+      snowfall: 80,                  // heavy snowfall
+      snowDepth: 9,                  // deep snow piled on the ground
+    },
+    build: buildStandardLevel,
+  },
+  {
+    name: "FEBRUARY",
+    days: 28,
+    theme: {
+      cellA: "rgba(120,70,110,0.18)", cellB: "rgba(95,55,95,0.18)",
+      ground: "#f2e3ec", groundTop: "#ffffff",
+      ice: "#d7b8e0",    iceTop: "#f0dcf4",
+      bannerBar: "rgba(40,22,40,0.82)", bannerAccent: "rgba(230,150,190,0.65)",
+      bannerText: "#f3c6dc",
+      snow: "#f6e6f0",
+      watermark: "rgba(220,170,200,0.035)",
+    },
+    season: {
+      sky: ["#221629", "#3a2740"],   // plum night, warming toward an early thaw
+      sun: { xFrac: 0.72, y: 82, r: 29, color: "#ffdca0",
+             glow: "rgba(255,210,150,0.28)" },   // higher, warmer sun
+      snowfall: 40,                  // snowfall easing off
+      snowDepth: 4,                  // snow thinning as it melts
+    },
+    build: buildStandardLevel,
+  },
+];
+
+/* ---------------------------------------------------------------------------
+ * ICONIC DATE PROPS — specific dates show a themed prop in their cell, so the
+ * calendar reads as real dates, not just numbers. Data-driven: look up the
+ * active month, then the day. Adding a holiday later is a single line, e.g.
+ * DECEMBER: { 25: "tree" }, OCTOBER: { 31: "pumpkin" }. The renderer
+ * (drawDateProps) does the lookup per visible cell.
+ * ------------------------------------------------------------------------- */
+const DATE_PROPS = {
+  JANUARY:  { 5: "snowman" },   // a snowman on Jan 5
+  FEBRUARY: { 14: "heart" },    // a valentine on Feb 14
+};
+
+// Active-month bindings — filled in by loadMonth(), read everywhere else.
+// DAYS_IN_MONTH and WORLD_W are per-month now (so February is 28 days wide).
+let currentMonth = 0;
+let MONTH_NAME, theme, season, platforms, gift, HOLIDAY_COL, DAYS_IN_MONTH, WORLD_W;
+let snowActive = 0;   // how many flakes of the pool are active this month
+
+// Swap in a month: set its length, palette, season, level; reset player.
+function loadMonth(i) {
+  currentMonth = i;
+  const m = MONTHS[i];
+  MONTH_NAME = m.name;
+  theme = m.theme;
+  season = m.season;
+  snowActive = Math.min(SNOW_COUNT, season.snowfall);
+  DAYS_IN_MONTH = m.days;
+  WORLD_W = DAYS_IN_MONTH * CELL;
+  const level = m.build(m.days);
+  platforms = level.platforms;
+  gift = level.gift;
+  // The gift's column is that month's "holiday" cell.
+  HOLIDAY_COL = Math.floor((gift.x + gift.w / 2) / CELL);
+  player.x = 60; player.y = 300; player.vx = 0; player.vy = 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * THE PLAYER
+ * Position (x,y) is the top-left corner. Velocity (vx,vy) is pixels/sec.
+ * "onGround" tells us if a jump is allowed and which friction to apply.
+ * ------------------------------------------------------------------------- */
+const player = {
+  x: 60,
+  y: 300,
+  w: 28,
+  h: 40,
+  vx: 0,
+  vy: 0,
+  onGround: false,
+  onIce: false,
+  facing: 1,        // 1 = looking right, -1 = left (set from movement)
+  runPhase: 0,      // accumulates while moving; drives the run cycle
+};
+// loadMonth(0) is called near the bottom, once every const it reads exists.
+
+/* ---------------------------------------------------------------------------
+ * INPUT
+ * We don't act on key events directly. Instead we record which keys are
+ * currently DOWN, and the update() step reads that state. This decouples
+ * "what the user is pressing" from "what the physics does", which is cleaner
+ * and lets us hold a key across many frames.
+ * ------------------------------------------------------------------------- */
+const keys = { left: false, right: false, jump: false };
+
+/* ---------------------------------------------------------------------------
+ * JUICE STATE — transient feel effects live here, separate from world data.
+ * shakeMag is the current screen-shake magnitude in pixels; it decays to 0.
+ * ------------------------------------------------------------------------- */
+let shakeMag = 0;
+let animClock = 0;   // ever-increasing time, drives idle breathing/sway
+
+/* ---------------------------------------------------------------------------
+ * GAME STATE MACHINE
+ * Three states drive the whole loop:
+ *   PLAYING    — normal physics + gameplay
+ *   TRANSITION — the page-flip is animating; physics is frozen
+ *   DONE       — the last built month is complete (end card)
+ * update() and draw() branch on `gameState`. A transition is just a timed
+ * animation between two snapshot images, so the rest of the engine stays simple.
+ * ------------------------------------------------------------------------- */
+let gameState = "PLAYING";
+
+const TRANSITION_DURATION = 0.85;   // seconds for one page-flip
+let transitionT = 0;                // 0..1 progress through the flip
+
+// Two offscreen canvases hold the outgoing (A) and incoming (B) page images.
+function makePage() {
+  const c = document.createElement("canvas");
+  c.width = VIEW_W; c.height = VIEW_H;
+  return c;
+}
+const pageA = makePage(), pageActx = pageA.getContext("2d");
+const pageB = makePage(), pageBctx = pageB.getContext("2d");
+
+// Begin the flip to the next month: snapshot the current page, load the next
+// month, snapshot that page, then hand control to the TRANSITION state.
+function startTransition() {
+  drawScene();                              // paint the outgoing month...
+  pageActx.clearRect(0, 0, VIEW_W, VIEW_H);
+  pageActx.drawImage(canvas, 0, 0);         // ...capture it as page A
+  loadMonth(currentMonth + 1);              // advance the live month
+  drawScene();                              // paint the incoming month...
+  pageBctx.clearRect(0, 0, VIEW_W, VIEW_H);
+  pageBctx.drawImage(canvas, 0, 0);         // ...capture it as page B
+  transitionT = 0;
+  gameState = "TRANSITION";
+}
+
+/* ---------------------------------------------------------------------------
+ * SNOW — January ambience. Each flake is {x, y, r, vy, sway}. We keep them in
+ * SCREEN space (not world space): snow falls past the camera as atmosphere, so
+ * it doesn't need to scroll with the level. Smaller flakes fall slower and
+ * fainter, which fakes depth. When a flake drops off the bottom it respawns up
+ * top — a fixed pool, so the cost is constant.
+ * ------------------------------------------------------------------------- */
+const SNOW_COUNT = 90;
+const snow = [];
+for (let i = 0; i < SNOW_COUNT; i++) {
+  snow.push({
+    x: Math.random() * VIEW_W,
+    y: Math.random() * VIEW_H,
+    r: 1 + Math.random() * 2,          // radius doubles as a depth cue
+    vy: 15 + Math.random() * 35,       // fall speed, px/sec
+    sway: Math.random() * Math.PI * 2, // phase of the side-to-side drift
+  });
+}
+
+// Called whenever the player dies. Triggers feel effects, then respawns.
+function die() {
+  shakeMag = SHAKE_ON_DEATH;
+  player.x = 60; player.y = 300; player.vx = 0; player.vy = 0;
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.code === "ArrowLeft")  keys.left = true;
+  if (e.code === "ArrowRight") keys.right = true;
+  if (e.code === "ArrowUp" || e.code === "Space") {
+    keys.jump = true;
+    e.preventDefault(); // stop Space from scrolling the page
+  }
+});
+window.addEventListener("keyup", (e) => {
+  if (e.code === "ArrowLeft")  keys.left = false;
+  if (e.code === "ArrowRight") keys.right = false;
+  if (e.code === "ArrowUp" || e.code === "Space") keys.jump = false;
+});
+
+/* ---------------------------------------------------------------------------
+ * COLLISION HELPER — AABB overlap test
+ * "AABB" = Axis-Aligned Bounding Box: a rectangle that isn't rotated. Two
+ * AABBs overlap only if they overlap on BOTH the x axis AND the y axis. This
+ * one function answers "are these two rectangles touching?" and is the
+ * workhorse of 2D collision.
+ * ------------------------------------------------------------------------- */
+function overlaps(a, b) {
+  return a.x < b.x + b.w &&
+         a.x + a.w > b.x &&
+         a.y < b.y + b.h &&
+         a.y + a.h > b.y;
+}
+
+/* ---------------------------------------------------------------------------
+ * UPDATE — advance the world by dt seconds
+ * Order matters: we move on each axis SEPARATELY and resolve collisions after
+ * each move. Resolving x and y separately is the simplest reliable way to stop
+ * a box against walls and floors without it getting stuck in corners.
+ * ------------------------------------------------------------------------- */
+function update(dt) {
+  // Non-playing states advance their own timers and skip physics entirely.
+  if (gameState === "TRANSITION") {
+    transitionT += dt / TRANSITION_DURATION;
+    if (transitionT >= 1) { transitionT = 1; gameState = "PLAYING"; }
+    return;
+  }
+  if (gameState === "DONE") { animClock += dt; return; }
+
+  // --- Horizontal: accelerate toward the held direction ---
+  if (keys.left)  player.vx -= MOVE_ACCEL * dt;
+  if (keys.right) player.vx += MOVE_ACCEL * dt;
+
+  // Apply friction only when no direction is held. The friction strength
+  // depends on what we're standing on — this is the ice mechanic.
+  if (!keys.left && !keys.right) {
+    const friction = player.onIce ? ICE_FRICTION : GROUND_FRICTION;
+    // Exponential decay toward zero. On grippy ground the speed collapses in a
+    // few frames; on ice it lingers, so the player keeps sliding. In the air
+    // we still apply a touch so you don't drift forever.
+    const f = player.onGround ? friction : 2;
+    player.vx -= player.vx * Math.min(1, f * dt);
+  }
+
+  // Clamp to top speed so acceleration can't run away.
+  if (player.vx >  MAX_SPEED) player.vx =  MAX_SPEED;
+  if (player.vx < -MAX_SPEED) player.vx = -MAX_SPEED;
+
+  // Move horizontally, then push out of any platform we hit.
+  player.x += player.vx * dt;
+  for (const p of platforms) {
+    if (overlaps(player, p)) {
+      if (player.vx > 0) player.x = p.x - player.w;       // hit left face
+      else if (player.vx < 0) player.x = p.x + p.w;       // hit right face
+      player.vx = 0;
+    }
+  }
+  // Keep the player inside the world horizontally.
+  if (player.x < 0) { player.x = 0; player.vx = 0; }
+  if (player.x + player.w > WORLD_W) { player.x = WORLD_W - player.w; player.vx = 0; }
+
+  // --- Vertical: gravity pulls down every frame ---
+  player.vy += GRAVITY * dt;
+  player.y += player.vy * dt;
+
+  // Assume we're airborne until a floor proves otherwise this frame.
+  player.onGround = false;
+  player.onIce = false;
+  for (const p of platforms) {
+    if (overlaps(player, p)) {
+      if (player.vy > 0) {                 // falling: landed on top
+        player.y = p.y - player.h;
+        player.vy = 0;
+        player.onGround = true;
+        if (p.ice) player.onIce = true;    // remember the surface type
+      } else if (player.vy < 0) {          // moving up: bonked head
+        player.y = p.y + p.h;
+        player.vy = 0;
+      }
+    }
+  }
+
+  // --- Jump: only from the ground ---
+  if (keys.jump && player.onGround) {
+    player.vy = JUMP_VELOCITY;
+    player.onGround = false;
+  }
+
+  // --- Fell off the world? That's a death. ---
+  if (player.y > VIEW_H + 200) {
+    die();
+  }
+
+  // Decay the screen shake toward zero (exponential ease-out). Snap tiny
+  // values to 0 so it stops cleanly instead of jittering forever.
+  shakeMag -= shakeMag * Math.min(1, SHAKE_DECAY * dt);
+  if (shakeMag < 0.3) shakeMag = 0;
+
+  // --- Gift pickup → advance the calendar ---
+  if (!gift.collected && overlaps(player, gift)) {
+    gift.collected = true;
+    if (currentMonth < MONTHS.length - 1) {
+      startTransition();   // flip to the next month
+      return;              // freeze the rest of this frame's physics
+    }
+    gameState = "DONE";    // last built month finished
+  }
+
+  // --- Animation bookkeeping (feel only; never touches physics) ---
+  animClock += dt;
+  if (player.vx >  5) player.facing = 1;
+  else if (player.vx < -5) player.facing = -1;
+  // Advance the run cycle proportional to speed: faster = quicker cadence.
+  // ~3 strides/sec at top speed (0.06 rad per px/sec).
+  player.runPhase += Math.abs(player.vx) * 0.06 * dt;
+
+  // --- Snow drift (ambience only) ---
+  for (const s of snow) {
+    s.y += s.vy * dt;
+    s.sway += dt;
+    s.x += Math.sin(s.sway) * 20 * dt;     // gentle side-to-side drift
+    if (s.y > VIEW_H) {                     // fell off the bottom: recycle on top
+      s.y = -2;
+      s.x = Math.random() * VIEW_W;
+    }
+    if (s.x < 0) s.x += VIEW_W;             // wrap horizontally
+    if (s.x > VIEW_W) s.x -= VIEW_W;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * CAMERA
+ * The world is wider than the screen, so we draw everything shifted left by
+ * camX. We center the camera on the player but clamp it to the world edges so
+ * we never scroll past the start or end.
+ * ------------------------------------------------------------------------- */
+function cameraX() {
+  let cam = player.x + player.w / 2 - VIEW_W / 2;
+  if (cam < 0) cam = 0;
+  if (cam > WORLD_W - VIEW_W) cam = WORLD_W - VIEW_W;
+  return cam;
+}
+
+/* ---------------------------------------------------------------------------
+ * STICKMAN — a figure drawn entirely from lines, animated with a run cycle.
+ *
+ * We draw the body as "bones" (segments between joints). To animate we move the
+ * FEET and HANDS along looping paths, then solve the knee/elbow with 2-bone
+ * inverse kinematics (IK): given the hip and foot positions, IK computes where
+ * the knee must sit so the thigh and shin keep their lengths. That produces
+ * natural bending for free.
+ * ------------------------------------------------------------------------- */
+
+// Solve the middle joint of a 2-bone limb. Returns the joint position plus the
+// (possibly pulled-in) end target. `bend` (+1/-1) picks which way it bows.
+function solveJoint(ax, ay, tx, ty, l1, l2, bend) {
+  let dx = tx - ax, dy = ty - ay;
+  let dist = Math.hypot(dx, dy) || 0.0001;
+  const reach = l1 + l2 - 0.01;           // a limb can't stretch past this
+  if (dist > reach) {                     // pull the target in to max reach
+    tx = ax + dx / dist * reach;
+    ty = ay + dy / dist * reach;
+    dx = tx - ax; dy = ty - ay; dist = reach;
+  }
+  const base = Math.atan2(dy, dx);
+  let c = (l1 * l1 + dist * dist - l2 * l2) / (2 * l1 * dist);
+  c = Math.max(-1, Math.min(1, c));       // clamp for acos safety
+  const ang = base + bend * Math.acos(c);
+  return { jx: ax + Math.cos(ang) * l1, jy: ay + Math.sin(ang) * l1, tx, ty };
+}
+
+function bone(ax, ay, bx, by, w) {
+  ctx.lineWidth = w;
+  ctx.beginPath();
+  ctx.moveTo(ax, ay);
+  ctx.lineTo(bx, by);
+  ctx.stroke();
+}
+
+// Draw a full 2-bone limb: anchor -> joint -> end.
+function limb(ax, ay, tx, ty, l1, l2, bend, w) {
+  const j = solveJoint(ax, ay, tx, ty, l1, l2, bend);
+  bone(ax, ay, j.jx, j.jy, w);
+  bone(j.jx, j.jy, j.tx, j.ty, w);
+}
+
+/* ---------------------------------------------------------------------------
+ * CALENDAR GRID — the faint wall-calendar lattice behind the play area.
+ * Vertical lines scroll with the camera (one per day column); every 7th is a
+ * week boundary and drawn a touch stronger. Horizontal lines are fixed and
+ * give the cells their height. We only loop over columns currently on screen,
+ * so the cost doesn't grow with the world width.
+ * ------------------------------------------------------------------------- */
+function drawCalendarGrid(camX) {
+  ctx.lineWidth = 1;
+  ctx.lineCap = "butt";
+
+  // Vertical day-column dividers (only the ones visible).
+  const firstCol = Math.floor(camX / CELL);
+  const lastCol  = Math.ceil((camX + VIEW_W) / CELL);
+  for (let c = firstCol; c <= lastCol; c++) {
+    const x = Math.round(c * CELL - camX) + 0.5;  // +0.5 keeps 1px lines crisp
+    // c % 7 === 0 marks the start of a week. The double-mod handles c < 0.
+    const isWeek = (((c % WEEK_DAYS) + WEEK_DAYS) % WEEK_DAYS) === 0;
+    ctx.strokeStyle = isWeek ? GRID_WEEK : GRID_LINE;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, VIEW_H);
+    ctx.stroke();
+  }
+
+  // Horizontal row lines — fixed vertically, so they don't slide as you run.
+  ctx.strokeStyle = GRID_LINE;
+  for (let y = GRID_TOP; y <= VIEW_H; y += CELL) {
+    const yy = Math.round(y) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, yy);
+    ctx.lineTo(VIEW_W, yy);
+    ctx.stroke();
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * CELL TINTS — fill each day-cell with a cool blue so the space reads as lit
+ * calendar cells instead of a black void. Adjacent days alternate between two
+ * shades (the way printed calendars band their cells), which makes each dated
+ * lane distinct as you run across it.
+ * ------------------------------------------------------------------------- */
+function drawCellTints(camX) {
+  const firstCol = Math.floor(camX / CELL);
+  const lastCol  = Math.ceil((camX + VIEW_W) / CELL);
+  for (let c = firstCol; c <= lastCol; c++) {
+    if (c < 0 || c >= DAYS_IN_MONTH) continue;
+    ctx.fillStyle = (c % 2 === 0) ? theme.cellA : theme.cellB;
+    ctx.fillRect(c * CELL - camX, GRID_TOP, CELL, VIEW_H - GRID_TOP);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * SNOW — draw the flake pool with PARALLAX so it reads as background. We shift
+ * each flake by a fraction of the camera position: the platforms move at the
+ * full camera rate, snow at a slower rate, so the snow sits visually behind the
+ * world instead of being glued to the screen. Bigger (nearer) flakes parallax a
+ * little more than small (farther) ones. We wrap the result back into the
+ * viewport so the same pool covers the whole level.
+ * ------------------------------------------------------------------------- */
+function drawSnow(camX) {
+  ctx.fillStyle = theme.snow;
+  for (let i = 0; i < snowActive; i++) {          // density varies by month
+    const s = snow[i];
+    const depth = 0.2 + (s.r / 3) * 0.3;          // 0.2 (far) .. 0.5 (near)
+    let x = s.x - camX * depth;
+    x = ((x % VIEW_W) + VIEW_W) % VIEW_W;         // wrap into [0, VIEW_W)
+    ctx.globalAlpha = 0.25 + (s.r / 3) * 0.45;    // smaller = fainter
+    ctx.beginPath();
+    ctx.arc(x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ---------------------------------------------------------------------------
+ * VIGNETTE — a soft radial darkening at the edges so the scene feels lit and
+ * atmospheric rather than flat. The center stays fully clear, so the player and
+ * platforms (which live near the middle) are never dimmed. The gradient is
+ * built once and cached.
+ * ------------------------------------------------------------------------- */
+let _vignette = null;
+function drawVignette() {
+  if (!_vignette) {
+    _vignette = ctx.createRadialGradient(
+      VIEW_W / 2, VIEW_H * 0.46, VIEW_H * 0.32,   // clear inner circle
+      VIEW_W / 2, VIEW_H * 0.5,  VIEW_W * 0.72    // dark outer reach
+    );
+    _vignette.addColorStop(0, "rgba(8,12,28,0)");
+    _vignette.addColorStop(1, "rgba(8,12,28,0.6)");
+  }
+  ctx.fillStyle = _vignette;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+}
+
+/* ---------------------------------------------------------------------------
+ * CELL WATERMARKS — a big faint day number centered in each cell. This is the
+ * strongest "you are INSIDE this dated square" cue: as you run, giant 1..31
+ * numbers slide past behind the action. Kept very low-alpha so it never fights
+ * the player or platforms. The holiday cell gets a warmer tint.
+ * ------------------------------------------------------------------------- */
+function drawCellWatermarks(camX) {
+  ctx.font = "bold 90px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const midY = GRID_TOP + (VIEW_H - GRID_TOP) / 2;
+  const firstCol = Math.floor(camX / CELL);
+  const lastCol  = Math.ceil((camX + VIEW_W) / CELL);
+  for (let c = firstCol; c <= lastCol; c++) {
+    if (c < 0 || c >= DAYS_IN_MONTH) continue;
+    // Very low alpha: a watermark, not a headline. To remove the big numbers
+    // entirely, just delete the drawCellWatermarks() call in draw().
+    ctx.fillStyle = c === HOLIDAY_COL ? "rgba(255,200,120,0.07)" : theme.watermark;
+    ctx.fillText(String(c + 1), c * CELL - camX + CELL / 2, midY);
+  }
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+}
+
+/* ---------------------------------------------------------------------------
+ * HOLIDAY CELL — the day column that holds the gift, marked like a holiday.
+ * A warm gold wash + border that gently pulses, so the eye is drawn to it.
+ * Drawn behind the platforms so it reads as the cell's background.
+ * ------------------------------------------------------------------------- */
+function drawHolidayCell(camX) {
+  const x = HOLIDAY_COL * CELL - camX;
+  if (x > VIEW_W || x + CELL < 0) return;          // off screen: skip
+  const pulse = 0.5 + 0.5 * Math.sin(animClock * 3);
+  ctx.fillStyle = `rgba(255,180,80,${0.06 + 0.05 * pulse})`;
+  ctx.fillRect(x, GRID_TOP, CELL, VIEW_H - GRID_TOP);
+  ctx.strokeStyle = `rgba(255,200,110,${0.35 + 0.25 * pulse})`;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x + 1, GRID_TOP + 1, CELL - 2, VIEW_H - GRID_TOP - 2);
+}
+
+/* ---------------------------------------------------------------------------
+ * DATE NUMBERS — one per day column, in its top-left corner like real print.
+ * Day = column index + 1, so they count up as you move right. The holiday
+ * column gets a brighter number and a star.
+ * ------------------------------------------------------------------------- */
+function drawDateNumbers(camX) {
+  ctx.font = "bold 13px system-ui, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  const firstCol = Math.floor(camX / CELL);
+  const lastCol  = Math.ceil((camX + VIEW_W) / CELL);
+  for (let c = firstCol; c <= lastCol; c++) {
+    if (c < 0) continue;                            // no day 0 or negatives
+    const isHoliday = c === HOLIDAY_COL;
+    ctx.fillStyle = isHoliday ? "rgba(255,205,120,0.95)" : DATE_COLOR;
+    const label = (c + 1) + (isHoliday ? " ★" : "");
+    ctx.fillText(label, c * CELL - camX + 6, GRID_TOP + 5);
+  }
+  ctx.textBaseline = "alphabetic";
+}
+
+/* ---------------------------------------------------------------------------
+ * WEEKDAY STRIP — MON..SUN repeating above the columns, so 7 cells = a week.
+ * Cycles with the column index; weekends are tinted. Scrolls with the camera
+ * so each label stays over its column.
+ * ------------------------------------------------------------------------- */
+function drawWeekdayStrip(camX) {
+  ctx.font = "bold 11px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const stripY = BANNER_H + (GRID_TOP - BANNER_H) / 2;
+  const firstCol = Math.floor(camX / CELL);
+  const lastCol  = Math.ceil((camX + VIEW_W) / CELL);
+  for (let c = firstCol; c <= lastCol; c++) {
+    const idx = (((c % WEEK_DAYS) + WEEK_DAYS) % WEEK_DAYS);
+    ctx.fillStyle = idx >= 5 ? WEEKEND_COLOR : WEEKDAY_COLOR;
+    ctx.fillText(WEEKDAYS[idx], c * CELL - camX + CELL / 2, stripY);
+  }
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+}
+
+/* ---------------------------------------------------------------------------
+ * MONTH BANNER — fixed title bar at the very top (does NOT scroll or shake).
+ * Drawn last, in screen space, like the header of a wall calendar.
+ * ------------------------------------------------------------------------- */
+function drawMonthBanner() {
+  ctx.fillStyle = theme.bannerBar;                  // translucent title bar
+  ctx.fillRect(0, 0, VIEW_W, BANNER_H);
+  ctx.fillStyle = theme.bannerAccent;               // accent underline
+  ctx.fillRect(0, BANNER_H - 2, VIEW_W, 2);
+
+  ctx.fillStyle = theme.bannerText;
+  ctx.font = "bold 18px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.save();
+  if ("letterSpacing" in ctx) ctx.letterSpacing = "4px";  // spaced like a title
+  ctx.fillText(MONTH_NAME, VIEW_W / 2, BANNER_H / 2);
+  ctx.restore();                                    // also resets letterSpacing
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+}
+
+function drawPlayer(camX) {
+  const cx = player.x - camX + player.w / 2;  // screen-x of the figure's center
+  const footY = player.y + player.h;          // feet sit on the box's bottom
+  const facing = player.facing;
+  const speed = Math.abs(player.vx);
+  const color = player.onIce ? "#9fd0ff" : "#ffcf66";
+
+  // Proportions (thin line figure; reads much lighter than the old block).
+  const THIGH = 9, SHIN = 9, TORSO = 13, UARM = 7, FARM = 6, HEAD_R = 4.5, NECK = 3;
+  const HIP_UP = 16;     // hip height above the feet
+  const LIMB_W = 3;
+
+  const airborne  = !player.onGround;
+  const running   = player.onGround && speed > 15;
+  const intensity = Math.min(1, speed / MAX_SPEED);
+
+  // ----- per-state: hip position, lean, and foot targets (f1 front, f2 back) -
+  let hipX = cx, hipY = footY - HIP_UP, lean = 0;
+  let f1x, f1y, f2x, f2y;
+  let armMode;
+
+  if (running) {
+    const p = player.runPhase;
+    lean = 0.32 * intensity;                         // tilt into the run
+    const bob = -2.2 * intensity * Math.cos(2 * p);  // body rises twice/stride
+    hipY = footY - HIP_UP + 1 + bob;
+
+    const swing = 4 + 7 * intensity;                 // fore/aft foot travel
+    const lift  = 10 * intensity;                    // swing-foot clearance
+    const reach = HIP_UP;                            // hip -> planted foot
+
+    f1x = hipX + facing * swing * Math.cos(p);
+    f1y = hipY + reach - Math.max(0, -Math.sin(p)) * lift;
+    const p2 = p + Math.PI;                          // other leg, half-cycle off
+    f2x = hipX + facing * swing * Math.cos(p2);
+    f2y = hipY + reach - Math.max(0, -Math.sin(p2)) * lift;
+
+    armMode = { type: "run", p, sw: 3 + 6 * intensity };
+  } else if (airborne) {
+    const rising = player.vy < 0;
+    lean = 0.12;
+    const legLen = rising ? 11 : 16;                 // tuck rising, reach falling
+    f1x = hipX + facing * 6; f1y = hipY + legLen;
+    f2x = hipX - facing * 4; f2y = hipY + legLen - 3;
+    armMode = { type: "air", rising };
+  } else {
+    const breathe = Math.sin(animClock * 2) * 0.6;   // slow standing breath
+    lean = 0.04;
+    hipY = footY - HIP_UP + breathe * 0.4;
+    f1x = hipX + 4; f1y = hipY + HIP_UP;             // feet slightly apart
+    f2x = hipX - 4; f2y = hipY + HIP_UP;
+    armMode = { type: "idle" };
+  }
+
+  // ----- torso, shoulder, head: a leaned "up" vector from the hip -----
+  const upAng = -Math.PI / 2 + facing * lean;
+  const shX = hipX + Math.cos(upAng) * TORSO;
+  const shY = hipY + Math.sin(upAng) * TORSO;
+  const headX = shX + Math.cos(upAng) * (NECK + HEAD_R);
+  const headY = shY + Math.sin(upAng) * (NECK + HEAD_R);
+
+  // ----- hand targets (h1 front arm, h2 back arm) -----
+  let h1x, h1y, h2x, h2y;
+  if (armMode.type === "run") {
+    const p = armMode.p, sw = armMode.sw;
+    h1x = shX + facing * sw * Math.cos(p + Math.PI); h1y = shY + 9 + 2 * Math.sin(p + Math.PI);
+    h2x = shX + facing * sw * Math.cos(p);           h2y = shY + 9 + 2 * Math.sin(p);
+  } else if (armMode.type === "air") {
+    const up = armMode.rising ? -3 : 8;              // arms up rising, down falling
+    h1x = shX + facing * 5; h1y = shY + up;
+    h2x = shX - facing * 4; h2y = shY + up + 2;
+  } else {
+    const sway = Math.sin(animClock * 1.3) * 0.6;
+    h1x = shX + 3 + sway; h1y = shY + 11;
+    h2x = shX - 3 - sway; h2y = shY + 11;
+  }
+
+  // ----- render: back limbs (dimmed for depth) -> torso/head -> front limbs --
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineCap = "round";
+  const kneeBend = -facing, elbowBend = facing;
+
+  ctx.globalAlpha = 0.55;
+  limb(hipX, hipY, f2x, f2y, THIGH, SHIN, kneeBend, LIMB_W);  // back leg
+  limb(shX, shY, h2x, h2y, UARM, FARM, elbowBend, LIMB_W);    // back arm
+  ctx.globalAlpha = 1;
+
+  bone(hipX, hipY, shX, shY, LIMB_W + 0.5);                   // torso
+  ctx.beginPath();
+  ctx.arc(headX, headY, HEAD_R, 0, Math.PI * 2);              // head
+  ctx.fill();
+
+  limb(hipX, hipY, f1x, f1y, THIGH, SHIN, kneeBend, LIMB_W);  // front leg
+  limb(shX, shY, h1x, h1y, UARM, FARM, elbowBend, LIMB_W);    // front arm
+}
+
+/* ---------------------------------------------------------------------------
+ * DRAW — paint one frame
+ * Everything is positioned relative to the camera (world x minus camX).
+ * ------------------------------------------------------------------------- */
+/* ---------------------------------------------------------------------------
+ * DATE PROP RENDERERS — small code-drawn icons sized to sit inside a day-cell,
+ * resting on the ground. One function per prop type; drawDateProps dispatches.
+ * ------------------------------------------------------------------------- */
+function drawSnowman(x, baseY) {
+  const r1 = 13, r2 = 9, r3 = 6.5;          // three stacked snowballs
+  const c1 = baseY - r1;                     // bottom ball center
+  const c2 = c1 - (r1 + r2 - 5);             // middle
+  const ch = c2 - (r2 + r3 - 4);             // head
+  ctx.fillStyle = "#fdfefe";
+  for (const ball of [[c1, r1], [c2, r2], [ch, r3]]) {
+    ctx.beginPath(); ctx.arc(x, ball[0], ball[1], 0, Math.PI * 2); ctx.fill();
+  }
+  // twig arms off the middle ball
+  ctx.strokeStyle = "#6b4a2b"; ctx.lineWidth = 1.5; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(x - r2, c2); ctx.lineTo(x - r2 - 7, c2 - 5); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x + r2, c2); ctx.lineTo(x + r2 + 7, c2 - 5); ctx.stroke();
+  // coal eyes
+  ctx.fillStyle = "#2a2e36";
+  ctx.beginPath(); ctx.arc(x - 2.4, ch - 1, 1, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 2.4, ch - 1, 1, 0, Math.PI * 2); ctx.fill();
+  // carrot nose
+  ctx.fillStyle = "#e8832a";
+  ctx.beginPath();
+  ctx.moveTo(x, ch); ctx.lineTo(x + 7, ch + 1.5); ctx.lineTo(x, ch + 2.5);
+  ctx.closePath(); ctx.fill();
+}
+
+function drawHeart(cx, cy, s) {
+  const r = 6 * s;                           // s = pulse scale
+  ctx.fillStyle = "#e8456b";
+  ctx.beginPath();                           // two lobes...
+  ctx.arc(cx - r * 0.55, cy, r * 0.6, 0, Math.PI * 2);
+  ctx.arc(cx + r * 0.55, cy, r * 0.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();                           // ...and the point
+  ctx.moveTo(cx - r * 1.12, cy + r * 0.2);
+  ctx.lineTo(cx + r * 1.12, cy + r * 0.2);
+  ctx.lineTo(cx, cy + r * 1.6);
+  ctx.closePath(); ctx.fill();
+}
+
+// Look up the active month + each visible day; draw any prop found in its cell.
+function drawDateProps(camX) {
+  const props = DATE_PROPS[MONTH_NAME];
+  if (!props) return;
+  const firstCol = Math.floor(camX / CELL);
+  const lastCol  = Math.ceil((camX + VIEW_W) / CELL);
+  for (let c = firstCol; c <= lastCol; c++) {
+    const type = props[c + 1];               // day = column + 1
+    if (!type) continue;
+    const x = c * CELL - camX + CELL / 2;     // cell center on screen
+    if (type === "snowman") drawSnowman(x, GROUND_Y);
+    else if (type === "heart") drawHeart(x, GROUND_Y - 38, 1 + 0.08 * Math.sin(animClock * 3));
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * SKY + SUN — the seasonal backdrop. Both read the active month's `season`, so
+ * the lighting changes as the year advances. The sky gradient is cached and
+ * only rebuilt when the month changes. The sun is fixed in screen space (it's
+ * distant) and its height/color/halo come straight from season.sun.
+ * ------------------------------------------------------------------------- */
+let _skyGrad = null, _skyKey = null;
+function drawSky() {
+  if (_skyKey !== MONTH_NAME) {
+    _skyGrad = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+    _skyGrad.addColorStop(0, season.sky[0]);
+    _skyGrad.addColorStop(1, season.sky[1]);
+    _skyKey = MONTH_NAME;
+  }
+  ctx.fillStyle = _skyGrad;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+}
+
+function drawSun() {
+  const s = season.sun;
+  const x = s.xFrac * VIEW_W, y = s.y, reach = s.r * 3.2;
+  // soft halo
+  const g = ctx.createRadialGradient(x, y, 0, x, y, reach);
+  g.addColorStop(0, s.glow);
+  g.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(x - reach, y - reach, reach * 2, reach * 2);
+  // disc
+  ctx.fillStyle = s.color;
+  ctx.beginPath(); ctx.arc(x, y, s.r, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawScene() {
+  const camX = cameraX();
+
+  // Seasonal sky + sun: the backdrop. Drawn before the shake transform so it
+  // stays put and never smears at the edges.
+  drawSky();
+  drawSun();
+
+  // Apply screen shake: translate the whole canvas by a random offset within
+  // ±shakeMag. save()/restore() brackets the offset so it doesn't accumulate
+  // across frames. When shakeMag is 0 this is a no-op.
+  ctx.save();
+  if (shakeMag > 0) {
+    const ox = (Math.random() * 2 - 1) * shakeMag;
+    const oy = (Math.random() * 2 - 1) * shakeMag;
+    ctx.translate(ox, oy);
+  }
+
+  // Calendar layer (behind the play area): cool cell tints, big cell numbers,
+  // lattice, holiday cell, day numbers, weekday strip. All scroll with camera.
+  drawCellTints(camX);
+  drawCellWatermarks(camX);
+  drawCalendarGrid(camX);
+  drawHolidayCell(camX);
+  drawDateNumbers(camX);
+  drawWeekdayStrip(camX);
+
+  // Falling snow drifts in front of the calendar but behind the platforms.
+  drawSnow(camX);
+
+  // Platforms — colors come from the active month's palette.
+  for (const p of platforms) {
+    ctx.fillStyle = p.ice ? theme.ice : theme.ground;
+    ctx.fillRect(p.x - camX, p.y, p.w, p.h);
+    // A lighter top edge sells the surface.
+    ctx.fillStyle = p.ice ? theme.iceTop : theme.groundTop;
+    ctx.fillRect(p.x - camX, p.y, p.w, 4);
+
+    // Seasonal snow piled on top — deep in January, thinning by February. This
+    // persistent layer is the clearest "time is passing" cue between months.
+    if (season.snowDepth > 0) {
+      ctx.fillStyle = "rgba(255,255,255,0.9)";
+      ctx.fillRect(p.x - camX, p.y - season.snowDepth, p.w, season.snowDepth + 3);
+    }
+
+    // Day-cell separators: thin ticks at each cell boundary the platform spans,
+    // so a long slab visibly reads as a row of dated cells you run across.
+    ctx.strokeStyle = "rgba(40,55,80,0.45)";
+    ctx.lineWidth = 1;
+    for (let bx = Math.ceil(p.x / CELL) * CELL; bx < p.x + p.w; bx += CELL) {
+      const sx = Math.round(bx - camX) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(sx, p.y);
+      ctx.lineTo(sx, Math.min(p.y + p.h, VIEW_H));
+      ctx.stroke();
+    }
+  }
+
+  // Iconic date props (snowman, valentine heart, …) sitting in their cells.
+  drawDateProps(camX);
+
+  // Gift (skip if collected).
+  if (!gift.collected) {
+    ctx.fillStyle = "#e84a5f";                       // red box
+    ctx.fillRect(gift.x - camX, gift.y, gift.w, gift.h);
+    ctx.fillStyle = "#ffd34e";                       // gold ribbon
+    ctx.fillRect(gift.x - camX + gift.w / 2 - 3, gift.y, 6, gift.h);
+    ctx.fillRect(gift.x - camX, gift.y + gift.h / 2 - 3, gift.w, 6);
+  }
+
+  // Player — a code-drawn stickman that runs, stands, and jumps.
+  drawPlayer(camX);
+
+  // End card — shown only once the last built month is complete.
+  if (gameState === "DONE") {
+    ctx.fillStyle = "rgba(0,0,0,0.55)";
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.fillStyle = "#ffd34e";
+    ctx.font = "bold 36px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("🎁 " + MONTH_NAME + " complete!", VIEW_W / 2, VIEW_H / 2);
+    ctx.textAlign = "start";
+  }
+
+  ctx.restore(); // end shake transform
+
+  // Soft vignette over the whole scene for depth (fixed, not shaken).
+  drawVignette();
+
+  // Month title is a fixed HUD element — never scrolls or shakes.
+  drawMonthBanner();
+}
+
+/* ---------------------------------------------------------------------------
+ * DRAW — top-level dispatcher. In PLAYING/DONE we render the live scene; during
+ * a flip we render the transition animation instead.
+ * ------------------------------------------------------------------------- */
+function draw() {
+  if (gameState === "TRANSITION") { drawTransition(); return; }
+  drawScene();
+}
+
+/* ---------------------------------------------------------------------------
+ * PAGE-FLIP — the headline moment. The incoming page (B) sits underneath; the
+ * outgoing page (A) peels up and foreshortens around its TOP edge, like turning
+ * a wall calendar. We scale A vertically by cos(angle): 1 = flat/full, 0 =
+ * edge-on (a line at the top). smoothstep eases the angle so it accelerates
+ * into a whoosh. A darkening underside + a bright crease at the fold sell the
+ * rotation in 3D.
+ * ------------------------------------------------------------------------- */
+function drawTransition() {
+  ctx.drawImage(pageB, 0, 0);                 // new page, already in place
+
+  const t = transitionT;
+  const p = t * t * (3 - 2 * t);              // smoothstep ease (0..1)
+  const scaleY = Math.cos(p * Math.PI / 2);   // 1 (flat) .. 0 (edge-on)
+  if (scaleY > 0.001) {
+    ctx.save();
+    ctx.scale(1, scaleY);                     // foreshorten from the top hinge
+    ctx.drawImage(pageA, 0, 0);
+    ctx.fillStyle = "rgba(0,0,0," + (0.55 * p) + ")"; // underside darkens as it turns
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.restore();
+    // Bright crease at the page's lower edge — the fold, and a sense of snap.
+    const creaseY = VIEW_H * scaleY;
+    ctx.fillStyle = "rgba(255,255,255," + (0.6 * (1 - p)) + ")";
+    ctx.fillRect(0, creaseY - 1.5, VIEW_W, 3);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * THE GAME LOOP
+ * requestAnimationFrame asks the browser to call us right before the next
+ * repaint (~60fps). It hands us a timestamp; we compute dt = seconds since the
+ * last frame and feed that to update(). Then we draw and ask for the next
+ * frame. We cap dt so that if you tab away and come back, the player doesn't
+ * teleport across the world in one giant step.
+ * ------------------------------------------------------------------------- */
+// Everything is defined now — load the starting month, then run the loop.
+loadMonth(0);
+
+let lastTime = 0;
+function loop(now) {
+  if (!lastTime) lastTime = now;
+  let dt = (now - lastTime) / 1000;   // ms → seconds
+  lastTime = now;
+  if (dt > 0.05) dt = 0.05;           // clamp big gaps (max 50ms step)
+
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
