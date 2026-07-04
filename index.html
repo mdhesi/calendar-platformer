@@ -200,11 +200,31 @@ const DATE_PROPS = {
   FEBRUARY: { 14: "heart" },    // a valentine on Feb 14
 };
 
+/* ---------------------------------------------------------------------------
+ * HANDWRITTEN CELL NOTES — little scribbles jotted into day cells, the way a
+ * real wall calendar collects "dentist 3pm" and "pay rent". Same data-driven
+ * shape as DATE_PROPS: month name -> { day: text }. Drawn in a handwriting
+ * font, faintly, with a per-day wobble/rotation so they read as ink, not UI.
+ * ------------------------------------------------------------------------- */
+const CELL_NOTES = {
+  JANUARY:  { 2: "gym 7am", 8: "so icy!!", 12: "buy salt",
+              19: "mind the gap", 24: "call mum", 29: "almost there" },
+  FEBRUARY: { 3: "tax stuff", 10: "careful — ice", 14: "dinner @ 8 ♥",
+              18: "gym (skipped)", 25: "spring soon?" },
+};
+
 // Active-month bindings — filled in by loadMonth(), read everywhere else.
 // DAYS_IN_MONTH and WORLD_W are per-month now (so February is 28 days wide).
 let currentMonth = 0;
 let MONTH_NAME, theme, season, platforms, gift, HOLIDAY_COL, DAYS_IN_MONTH, WORLD_W;
 let snowActive = 0;   // how many flakes of the pool are active this month
+
+// Hand-marked calendar state: days get crossed off with a red marker X once the
+// player has moved past their cell. maxDayReached only ever grows (walking back
+// doesn't un-cross a day — the time has passed). dayCrossTime records WHEN each
+// day was crossed so the X can animate its strokes in.
+let maxDayReached = 0;
+let dayCrossTime = [];
 
 // Swap in a month: set its length, palette, season, level; reset player.
 function loadMonth(i) {
@@ -221,6 +241,10 @@ function loadMonth(i) {
   gift = level.gift;
   // The gift's column is that month's "holiday" cell.
   HOLIDAY_COL = Math.floor((gift.x + gift.w / 2) / CELL);
+  maxDayReached = 0;      // a fresh page: no days crossed off yet
+  dayCrossTime = [];
+  footprints.length = 0;  // a fresh page has fresh, untrodden snow
+  if (wind) wind.gain.gain.value = windGainFor(season);  // retune the wind
   player.x = 60; player.y = 300; player.vx = 0; player.vy = 0;
 }
 
@@ -314,6 +338,58 @@ for (let i = 0; i < SNOW_COUNT; i++) {
     sway: Math.random() * Math.PI * 2, // phase of the side-to-side drift
   });
 }
+
+/* ---------------------------------------------------------------------------
+ * FOOTPRINTS — the player leaves prints in the snow, one per stride, which
+ * fade out over a few seconds. Unlike the snow flakes these live in WORLD
+ * space (they're stamped onto the ground, so they must scroll with the level —
+ * compare the SNOW comment above, where screen space was the right choice).
+ * A capped array keeps the cost constant: oldest print is dropped past 80.
+ * ------------------------------------------------------------------------- */
+const footprints = [];
+const FOOTPRINT_LIFE = 7;      // seconds before a print fades away
+let lastStride = 0;            // which stride we last stamped, from runPhase
+
+/* ---------------------------------------------------------------------------
+ * WIND AMBIENCE — a quiet looping wind bed, synthesized with the Web Audio
+ * API so there's no audio file to load. The recipe: a buffer of "brown" noise
+ * (random steps, so it rumbles instead of hissing) looped through a lowpass
+ * filter, with a slow LFO nudging the filter cutoff up and down — that slow
+ * wobble is what reads as gusts. Browsers block audio until the user
+ * interacts with the page (the "autoplay policy"), so we start it lazily on
+ * the first keypress instead of at load.
+ * ------------------------------------------------------------------------- */
+let wind = null;   // { gain } once started; loadMonth retunes it per season
+function windGainFor(s) { return 0.015 + s.snowfall * 0.0004; }  // snowier = windier
+function startAmbience() {
+  const ac = new AudioContext();
+  const len = ac.sampleRate * 2;
+  const buf = ac.createBuffer(1, len, ac.sampleRate);
+  const d = buf.getChannelData(0);
+  let last = 0;
+  for (let i = 0; i < len; i++) {          // brown noise: a drifting random walk
+    last = (last + 0.02 * (Math.random() * 2 - 1)) / 1.02;
+    d[i] = last * 3.5;
+  }
+  const src = ac.createBufferSource();
+  src.buffer = buf;
+  src.loop = true;
+  const filter = ac.createBiquadFilter();
+  filter.type = "lowpass";
+  filter.frequency.value = 380;            // only the low rumble gets through
+  const gain = ac.createGain();
+  gain.gain.value = windGainFor(season);
+  const lfo = ac.createOscillator();       // the gust cycle: ~8s per swell
+  lfo.frequency.value = 0.13;
+  const lfoGain = ac.createGain();
+  lfoGain.gain.value = 240;                // how far a gust opens the filter
+  lfo.connect(lfoGain).connect(filter.frequency);
+  src.connect(filter).connect(gain).connect(ac.destination);
+  src.start();
+  lfo.start();
+  wind = { gain };
+}
+window.addEventListener("keydown", startAmbience, { once: true });
 
 // Called whenever the player dies. Triggers feel effects, then respawns.
 function die() {
@@ -450,6 +526,25 @@ function update(dt) {
   // Advance the run cycle proportional to speed: faster = quicker cadence.
   // ~3 strides/sec at top speed (0.06 rad per px/sec).
   player.runPhase += Math.abs(player.vx) * 0.06 * dt;
+
+  // Stamp a footprint each stride while running on snowy ground. One stride =
+  // half a run cycle (each π of runPhase is the other foot landing).
+  if (player.onGround && season.snowDepth > 0 && Math.abs(player.vx) > 40) {
+    const stride = Math.floor(player.runPhase / Math.PI);
+    if (stride !== lastStride) {
+      footprints.push({ x: player.x + player.w / 2 + player.facing * 4,
+                        y: player.y + player.h, t: animClock });
+      if (footprints.length > 80) footprints.shift();
+      lastStride = stride;
+    }
+  }
+
+  // Cross off each day the player has fully moved past (entered the next cell).
+  const playerDay = Math.floor((player.x + player.w / 2) / CELL) + 1;
+  while (maxDayReached < playerDay - 1) {
+    maxDayReached++;
+    dayCrossTime[maxDayReached] = animClock;
+  }
 
   // --- Snow drift (ambience only) ---
   for (const s of snow) {
@@ -642,8 +737,8 @@ function drawCellWatermarks(camX) {
 
 /* ---------------------------------------------------------------------------
  * HOLIDAY CELL — the day column that holds the gift, marked like a holiday.
- * A warm gold wash + border that gently pulses, so the eye is drawn to it.
- * Drawn behind the platforms so it reads as the cell's background.
+ * A warm gold wash that gently pulses, plus a red felt-tip circle around the
+ * date number — the way people ring an important day on a real calendar.
  * ------------------------------------------------------------------------- */
 function drawHolidayCell(camX) {
   const x = HOLIDAY_COL * CELL - camX;
@@ -651,9 +746,67 @@ function drawHolidayCell(camX) {
   const pulse = 0.5 + 0.5 * Math.sin(animClock * 3);
   ctx.fillStyle = `rgba(255,180,80,${0.06 + 0.05 * pulse})`;
   ctx.fillRect(x, GRID_TOP, CELL, VIEW_H - GRID_TOP);
-  ctx.strokeStyle = `rgba(255,200,110,${0.35 + 0.25 * pulse})`;
-  ctx.lineWidth = 2;
-  ctx.strokeRect(x + 1, GRID_TOP + 1, CELL - 2, VIEW_H - GRID_TOP - 2);
+
+  // Two slightly offset, slightly open ellipse passes read as one quick loop of
+  // a marker pen rather than a perfect printed ellipse.
+  ctx.strokeStyle = `rgba(226,74,58,${0.55 + 0.2 * pulse})`;
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  for (let pass = 0; pass < 2; pass++) {
+    ctx.beginPath();
+    ctx.ellipse(x + 32 + pass, GRID_TOP + 13 + pass * 1.5, 30, 14 + pass,
+                -0.06, 0.25, Math.PI * 2 + 0.6);
+    ctx.stroke();
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * CROSSED-OFF DAYS — a red marker X over every day the player has passed, so
+ * running through the month literally uses it up. Each X strokes itself in over
+ * ~0.3s (first diagonal, then the second) right as you cross the boundary.
+ *
+ * wob() is a tiny deterministic hash: it turns an integer into a stable
+ * pseudo-random value in -1..1. Seeding the wobble from the day number makes
+ * every X look hand-drawn but keeps it identical frame to frame (true
+ * Math.random() here would make the strokes shimmer).
+ * ------------------------------------------------------------------------- */
+function wob(n) {
+  const f = Math.sin(n * 127.1) * 43758.5453;
+  return (f - Math.floor(f)) * 2 - 1;
+}
+
+function drawDayCrosses(camX) {
+  ctx.strokeStyle = "rgba(226,74,58,0.6)";        // red felt-tip
+  ctx.lineWidth = 5;
+  ctx.lineCap = "round";
+  const firstCol = Math.max(0, Math.floor(camX / CELL));
+  const lastCol  = Math.ceil((camX + VIEW_W) / CELL);
+  for (let c = firstCol; c <= lastCol; c++) {
+    const day = c + 1;
+    if (day > maxDayReached) continue;
+    const prog = Math.min(1, (animClock - (dayCrossTime[day] || 0)) * 3.5);
+    const cx = c * CELL - camX + CELL / 2;
+    const cy = GRID_TOP + 62;                     // upper cell, below the date
+    const s = 26;
+    // Four corner points, each nudged by the hand-wobble hash.
+    const x0 = cx - s + wob(day) * 4,      y0 = cy - s + wob(day + 9) * 4;
+    const x1 = cx + s + wob(day + 3) * 4,  y1 = cy + s + wob(day + 5) * 4;
+    const x2 = cx + s + wob(day + 7) * 4,  y2 = cy - s + wob(day + 11) * 4;
+    const x3 = cx - s + wob(day + 13) * 4, y3 = cy + s + wob(day + 17) * 4;
+    // First diagonal draws during prog 0..0.5, the second during 0.5..1.
+    const p1 = Math.min(1, prog * 2);
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x0 + (x1 - x0) * p1, y0 + (y1 - y0) * p1);
+    ctx.stroke();
+    if (prog > 0.5) {
+      const p2 = (prog - 0.5) * 2;
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(x2 + (x3 - x2) * p2, y2 + (y3 - y2) * p2);
+      ctx.stroke();
+    }
+  }
 }
 
 /* ---------------------------------------------------------------------------
@@ -675,6 +828,70 @@ function drawDateNumbers(camX) {
     ctx.fillText(label, c * CELL - camX + 6, GRID_TOP + 5);
   }
   ctx.textBaseline = "alphabetic";
+}
+
+/* ---------------------------------------------------------------------------
+ * CELL NOTES RENDERER — the handwritten scribbles from CELL_NOTES. Each note
+ * gets a stable per-day nudge and tilt from wob() (same trick as the day
+ * crosses) so the handwriting looks casual but never shimmers.
+ * ------------------------------------------------------------------------- */
+function drawCellNotes(camX) {
+  const notes = CELL_NOTES[MONTH_NAME];
+  if (!notes) return;
+  ctx.font = "italic 15px 'Bradley Hand', 'Segoe Print', 'Comic Sans MS', cursive";
+  ctx.textAlign = "center";
+  const firstCol = Math.floor(camX / CELL);
+  const lastCol  = Math.ceil((camX + VIEW_W) / CELL);
+  for (let c = firstCol; c <= lastCol; c++) {
+    const note = notes[c + 1];
+    if (!note) continue;
+    ctx.save();
+    ctx.translate(c * CELL - camX + CELL / 2, GRID_TOP + 112 + wob(c) * 5);
+    ctx.rotate(wob(c + 21) * 0.06);          // a few degrees of hand-tilt
+    ctx.fillStyle = "rgba(150,175,220,0.55)"; // faded ballpoint ink
+    ctx.fillText(note, 0, 0);
+    ctx.restore();
+  }
+  ctx.textAlign = "left";
+}
+
+/* ---------------------------------------------------------------------------
+ * FOOTPRINTS RENDERER — small dark ellipses pressed into the snow line, fading
+ * with age. Drawn in world space (offset by camX) so they stay where they were
+ * stamped as the camera scrolls.
+ * ------------------------------------------------------------------------- */
+function drawFootprints(camX) {
+  for (const f of footprints) {
+    const age = animClock - f.t;
+    if (age > FOOTPRINT_LIFE) continue;
+    ctx.fillStyle = `rgba(90,120,170,${0.35 * (1 - age / FOOTPRINT_LIFE)})`;
+    ctx.beginPath();
+    ctx.ellipse(f.x - camX, f.y - 2, 4, 1.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * PAPER GRAIN — a static speckle of per-pixel noise at very low alpha over the
+ * whole frame, which makes the scene read as printed paper instead of flat
+ * pixels. Generated once into an offscreen canvas (per-pixel work is expensive,
+ * so we never redo it), then stamped each frame with one cheap drawImage.
+ * ------------------------------------------------------------------------- */
+let _grain = null;
+function drawPaperGrain() {
+  if (!_grain) {
+    _grain = document.createElement("canvas");
+    _grain.width = VIEW_W; _grain.height = VIEW_H;
+    const g = _grain.getContext("2d");
+    const img = g.createImageData(VIEW_W, VIEW_H);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const v = Math.random() * 255;
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
+      img.data[i + 3] = 13;                  // ~5% alpha: felt, not seen
+    }
+    g.putImageData(img, 0, 0);
+  }
+  ctx.drawImage(_grain, 0, 0);
 }
 
 /* ---------------------------------------------------------------------------
@@ -707,6 +924,18 @@ function drawMonthBanner() {
   ctx.fillRect(0, 0, VIEW_W, BANNER_H);
   ctx.fillStyle = theme.bannerAccent;               // accent underline
   ctx.fillRect(0, BANNER_H - 2, VIEW_W, 2);
+
+  // Binder rings across the top edge: this page HANGS from a wall-calendar
+  // coil. Each ring is a punched hole plus a metal arc dipping through it (the
+  // arc's center sits above the canvas, so only its lower curve shows).
+  for (let x = 40; x < VIEW_W; x += 80) {
+    ctx.fillStyle = "rgba(5,8,16,0.9)";
+    ctx.beginPath(); ctx.ellipse(x, 9, 5, 3.5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#aeb6c4";
+    ctx.lineWidth = 2.5;
+    ctx.lineCap = "round";
+    ctx.beginPath(); ctx.arc(x - 2, -4, 13, 0.25 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  }
 
   ctx.fillStyle = theme.bannerText;
   ctx.font = "bold 18px system-ui, sans-serif";
@@ -935,6 +1164,8 @@ function drawScene() {
   drawCalendarGrid(camX);
   drawHolidayCell(camX);
   drawDateNumbers(camX);
+  drawCellNotes(camX);
+  drawDayCrosses(camX);
   drawWeekdayStrip(camX);
 
   // Falling snow drifts in front of the calendar but behind the platforms.
@@ -968,6 +1199,9 @@ function drawScene() {
     }
   }
 
+  // Footprints pressed into the snow tops (world space, drawn over platforms).
+  drawFootprints(camX);
+
   // Iconic date props (snowman, valentine heart, …) sitting in their cells.
   drawDateProps(camX);
 
@@ -995,6 +1229,9 @@ function drawScene() {
   }
 
   ctx.restore(); // end shake transform
+
+  // Paper grain over everything: the whole scene is a printed page.
+  drawPaperGrain();
 
   // Soft vignette over the whole scene for depth (fixed, not shaken).
   drawVignette();

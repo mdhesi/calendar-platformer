@@ -6,7 +6,9 @@ Built in vanilla JavaScript + HTML5 canvas — **no engine, no build step**.
 
 ## Play
 
-Open `index.html` in any modern browser. That's it.
+**▶ [Play it in your browser](https://mdhesi.github.io/calendar-platformer/)** — no install, just click.
+
+(Or open `index.html` locally in any modern browser.)
 
 - **← / →** — run
 - **Space / ↑** — jump
